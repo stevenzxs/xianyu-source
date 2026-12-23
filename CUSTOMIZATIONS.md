@@ -17,9 +17,9 @@
 
 ### 2. `.github/workflows/docker-publish.yml` — 增加 portable-custom 分支触发
 
-- **改动**：push 触发分支增加 `portable-custom`；新增 tag `portable-latest`（仅 portable-custom 分支构建时打上）。镜像发布到 `ghcr.io/stevenzxs/xianyu-source`。
+- **改动**：push 触发分支增加 `portable-custom`；新增 tag `portable-latest`（仅 portable-custom 分支构建时打上）；镜像发布到 `ghcr.io/stevenzxs/xianyu-source`；**平台只构建 linux/amd64**（上游为 amd64+arm64 双架构，构建需 40+ 分钟；fork 部署目标均为 amd64，砍掉 arm64 后约 10-15 分钟）。
 - **原因**：上游 workflow 只在 push 到 `main` 或 `v*` tag 时构建；我们的生产分支是 portable-custom，需要推送到它时自动构建发布。
-- **合并提示**：上游若更新此 workflow，注意保留这两个定制。
+- **合并提示**：上游若更新此 workflow，注意保留这三处定制；如未来需要支持 ARM 设备（NAS 等），把 platforms 改回 `linux/amd64,linux/arm64` 即可。
 
 ## 同步上游 SOP（供 AI / 人工执行，务必按顺序）
 

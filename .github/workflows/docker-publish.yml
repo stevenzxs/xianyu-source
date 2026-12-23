@@ -64,7 +64,9 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
+          # fork 定制：只构建 amd64（部署服务器为 amd64；砍掉 QEMU 模拟的 arm64 可将
+          # 构建时间从 40+ 分钟降到约 10-15 分钟）。如需恢复双架构，改回 linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
