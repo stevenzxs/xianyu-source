@@ -284,6 +284,7 @@ class DBManager:
                 system_shipped INTEGER DEFAULT 0,
                 version INTEGER DEFAULT 1,
                 chat_id TEXT DEFAULT '',
+                seller_note TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -809,6 +810,9 @@ class DBManager:
                 )
             ''')
 
+            # item_replay 历史数据去重并加 (cookie_id, item_id) 唯一索引
+            self._migrate_item_reply_unique_index(cursor)
+
             # 创建默认回复记录表（记录已回复的chat_id）
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS default_reply_records (
@@ -1078,6 +1082,14 @@ class DBManager:
             if 'user_agent' not in ai_setting_columns:
                 cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN user_agent TEXT")
                 logger.info("数据库迁移完成：添加AI设置列 user_agent")
+
+            # 检查orders表是否存在seller_note列（卖家手动备注，空串=无备注）
+            cursor.execute("PRAGMA table_info(orders)")
+            order_columns = [column[1] for column in cursor.fetchall()]
+            if 'seller_note' not in order_columns:
+                logger.info("添加orders表的seller_note列...")
+                cursor.execute("ALTER TABLE orders ADD COLUMN seller_note TEXT DEFAULT ''")
+                logger.info("数据库迁移完成：添加seller_note列")
 
             # 确保商品同步配置存在
             cursor.execute("SELECT key FROM system_settings WHERE key IN ('item_sync_enabled', 'item_sync_interval', 'item_sync_max_pages')")
@@ -4495,12 +4507,26 @@ class DBManager:
         """使用SMTP方式发送邮件；raise_errors=True 时不吞异常，供调用方翻译成用户可读的原因"""
         try:
             import smtplib
+            from email.header import Header
             from email.mime.text import MIMEText
             from email.mime.multipart import MIMEMultipart
+            from email.utils import formataddr, parseaddr
 
             msg = MIMEMultipart()
             msg['Subject'] = subject
-            msg['From'] = smtp_from
+            # 「发件人显示名」可能是纯显示名、“显示名 <地址>”或纯地址三种写法。
+            # 注意 parseaddr 对纯文本（如纯中文显示名）会把整串误当“地址”返回，
+            # 因此解析结果必须含 @ 才视为合法地址，否则当作纯显示名处理，
+            # From 地址回退到发件邮箱 smtp_user
+            display_name, from_addr = parseaddr(smtp_from)
+            if not from_addr or '@' not in from_addr:
+                display_name, from_addr = smtp_from, smtp_user
+            # 中文等非 ASCII 显示名必须先按 RFC 2047 编码再拼入 From 头：
+            # 裸拼非 ASCII 会被序列化成不含地址的编码词（或把地址整个裹进编码词），
+            # QQ 邮箱等校验严格的收件方会以 550 拒收（issue #92）
+            if display_name and not display_name.isascii():
+                display_name = str(Header(display_name, 'utf-8'))
+            msg['From'] = formataddr((display_name, from_addr))
             msg['To'] = email
 
             msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
@@ -4551,10 +4577,34 @@ class DBManager:
             return ok, f"测试邮件已发送至 {email_to}，请查收（记得看一眼垃圾箱）"
         except smtplib.SMTPAuthenticationError:
             return False, "SMTP 认证失败：请核对发件邮箱与密码/授权码（QQ 邮箱等须用授权码，不是登录密码）"
+        except smtplib.SMTPException as exc:
+            # 注意顺序：smtplib.SMTPException 同时是 OSError 的子类，必须放在
+            # OSError 分支之前，否则 550 等“服务器已应答并拒信”会被误报成
+            # “无法连接”（issue #92）。这里回显 SMTP 状态码与服务器原始错误文本，
+            # 让用户能区分“服务端拒收”与“本地连不上”
+            return False, f"SMTP 服务器返回错误：{self._smtp_error_detail(exc)}"
         except (TimeoutError, ConnectionError, OSError):
             return False, f"无法连接 {smtp_server}:{smtp_port}：请核对服务器地址和端口是否正确、端口是否被防火墙拦截"
-        except smtplib.SMTPException as exc:
-            return False, f"SMTP 服务器返回错误：{exc}"
+
+    @staticmethod
+    def _smtp_error_detail(exc: Exception) -> str:
+        """提取 SMTP 状态码与服务器原始错误文本（如 550 xxx）；取不到时退化为 str(exc)。"""
+        # 收件人全部被拒时，smtplib 把各收件人的 (状态码, 错误文本) 存在 recipients 字典里
+        recipients = getattr(exc, 'recipients', None)
+        if recipients:
+            parts = []
+            for addr, (code, err) in recipients.items():
+                if isinstance(err, bytes):
+                    err = err.decode('utf-8', 'replace').strip()
+                parts.append(f"{addr}: {code} {err}")
+            return '; '.join(parts)
+        code = getattr(exc, 'smtp_code', None)
+        err = getattr(exc, 'smtp_error', None)
+        if isinstance(err, bytes):
+            err = err.decode('utf-8', 'replace').strip()
+        if code is not None and err:
+            return f"{code} {err}"
+        return str(exc)
 
     @staticmethod
     def _serialize_delivery_template_images(images):
@@ -7358,7 +7408,8 @@ class DBManager:
                 # 先尝试查询包含version的订单
                 cursor.execute('''
                 SELECT order_id, item_id, buyer_id, spec_name, spec_value,
-                       quantity, amount, order_status, cookie_id, is_bargain, created_at, updated_at, version, chat_id
+                       quantity, amount, order_status, cookie_id, is_bargain, created_at, updated_at, version, chat_id,
+                       seller_note
                 FROM orders WHERE order_id = ?
                 ''', (order_id,))
 
@@ -7380,7 +7431,8 @@ class DBManager:
                         'created_at': row[10],
                         'updated_at': row[11],
                         'version': row[12] if len(row) > 12 else 1,  # 默认版本为1
-                        'chat_id': row[13] if len(row) > 13 else ''
+                        'chat_id': row[13] if len(row) > 13 else '',
+                        'seller_note': row[14] or '' if len(row) > 14 else ''
                     }
                 return None
 
@@ -7457,7 +7509,8 @@ class DBManager:
                 cursor.execute('''
                 SELECT order_id, item_id, buyer_id, spec_name, spec_value,
                        quantity, amount, order_status, is_bargain, created_at, updated_at,
-                       receiver_name, receiver_phone, receiver_address
+                       receiver_name, receiver_phone, receiver_address,
+                       buy_num, post_fee, receiver_city, seller_note
                 FROM orders WHERE cookie_id = ?
                 ORDER BY created_at DESC LIMIT ?
                 ''', (cookie_id, limit))
@@ -7480,7 +7533,12 @@ class DBManager:
                         'updated_at': row[10],
                         'receiver_name': row[11],
                         'receiver_phone': row[12],
-                        'receiver_address': row[13]
+                        'receiver_address': row[13],
+                        # 补充导出等消费方需要的字段
+                        'buy_num': row[14],
+                        'post_fee': row[15],
+                        'receiver_city': row[16],
+                        'seller_note': row[17] or ''
                     })
 
                 return orders
@@ -7635,34 +7693,40 @@ class DBManager:
         except Exception as e:
             logger.error(f"升级keywords表失败: {e}")
             raise
-    def get_item_replay(self, item_id: str) -> Optional[Dict[str, Any]]:
-        """
-        根据商品ID获取商品回复信息，并返回统一格式
+    def _migrate_item_reply_unique_index(self, cursor):
+        """给 item_replay 表补上 (cookie_id, item_id) 唯一索引。
 
-        Args:
-            item_id (str): 商品ID
-
-        Returns:
-            Optional[Dict[str, Any]]: 商品回复信息字典（统一格式），找不到返回 None
+        历史版本的 update_item_reply 是先 UPDATE 后 INSERT，并发时同一
+        (cookie_id, item_id) 会插入多行；而读取走 fetchone 且无排序，取到哪一行
+        完全不确定，表现为商品回复时灵时不灵。迁移时先按 (cookie_id, item_id)
+        去重（保留 id 最大的一条，即最近写入的），再建唯一索引，之后写入统一走
+        ON CONFLICT upsert。
         """
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_item_replay_unique'"
+        )
+        if cursor.fetchone():
+            return
+
+        logger.info("开始迁移item_replay表唯一索引...")
+        self._execute_sql(
+            cursor,
+            '''
+            DELETE FROM item_replay
+            WHERE id NOT IN (
+                SELECT MAX(id) FROM item_replay
+                GROUP BY cookie_id, item_id
+            )
+            ''',
+        )
         try:
-            with self.lock:
-                cursor = self.conn.cursor()
-                cursor.execute('''
-                    SELECT reply_content FROM item_replay
-                    WHERE item_id = ?
-                ''', (item_id,))
-
-                row = cursor.fetchone()
-                if row:
-                    (reply_content,) = row
-                    return {
-                        'reply_content': reply_content or ''
-                    }
-                return None
-        except Exception as e:
-            logger.error(f"获取商品回复失败: {e}")
-            return None
+            self._execute_sql(
+                cursor,
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_item_replay_unique "
+                "ON item_replay(cookie_id, item_id)",
+            )
+        except sqlite3.OperationalError as e:
+            logger.warning(f"创建item_replay唯一索引失败（可能存在历史重复数据）: {e}")
 
     def get_item_reply(self, cookie_id: str, item_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -7711,18 +7775,16 @@ class DBManager:
         try:
             with self.lock:
                 cursor = self.conn.cursor()
+                # 依赖 (cookie_id, item_id) 唯一索引做原子 upsert。
+                # 原先的先 UPDATE 后 INSERT 在并发下会插入重复行，且读取时
+                # fetchone 无排序，结果不确定
                 cursor.execute('''
-                    UPDATE item_replay
-                    SET reply_content = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE cookie_id = ? AND item_id = ?
-                ''', (reply_content, cookie_id, item_id))
-
-                if cursor.rowcount == 0:
-                    # 如果没更新到，说明该条记录不存在，可以考虑插入
-                    cursor.execute('''
-                        INSERT INTO item_replay (item_id, cookie_id, reply_content, created_at, updated_at)
-                        VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ''', (item_id, cookie_id, reply_content))
+                    INSERT INTO item_replay (item_id, cookie_id, reply_content, created_at, updated_at)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ON CONFLICT(cookie_id, item_id) DO UPDATE SET
+                        reply_content = excluded.reply_content,
+                        updated_at = CURRENT_TIMESTAMP
+                ''', (item_id, cookie_id, reply_content))
 
                 self.conn.commit()
             return True
@@ -7745,9 +7807,9 @@ class DBManager:
                 cursor.execute('''
                 SELECT r.item_id, r.cookie_id, r.reply_content, r.created_at, r.updated_at, i.item_title, i.item_detail
                     FROM item_replay r
-                    LEFT JOIN item_info i ON i.item_id = r.item_id
+                    LEFT JOIN item_info i ON i.item_id = r.item_id AND i.cookie_id = r.cookie_id
                     WHERE r.cookie_id = ?
-                    ORDER BY r.updated_at DESC
+                    ORDER BY r.updated_at DESC, r.id DESC
                 ''', (cookie_id,))
 
                 columns = [description[0] for description in cursor.description]
@@ -8391,6 +8453,32 @@ class DBManager:
 
             except Exception as e:
                 logger.error(f"更新订单地址失败: {order_id} - {e}")
+                self.conn.rollback()
+                return False
+
+    def update_order_note(self, order_id: str, note: str):
+        """
+        更新订单的卖家备注
+
+        Args:
+            order_id: 订单ID
+            note: 备注内容（允许空串，表示清空备注）
+
+        Returns:
+            bool: 更新是否成功（订单不存在时返回 False）
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "UPDATE orders SET seller_note = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE order_id = ?",
+                    (note, order_id)
+                )
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"更新订单备注失败: {order_id} - {e}")
                 self.conn.rollback()
                 return False
 

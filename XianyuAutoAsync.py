@@ -4558,18 +4558,15 @@ class XianyuLive:
                 return "EMPTY_REPLY"  # 返回特殊标记表示不回复
 
             # 进行变量替换
+            # 注意：商品专属回复已在上方通过 get_item_reply(cookie_id, item_id) 按
+            # 账号隔离查询并完成变量替换；此处不再按 item_id 二次查询，避免跨账号
+            # 串用其他账号的商品回复、绕过占位符替换或用空内容覆盖账号默认回复
             try:
-                # 获取当前商品是否有设置自动回复
-                item_replay = db_manager.get_item_replay(item_id)
-
                 formatted_reply = reply_content.format(
                     send_user_name=send_user_name,
                     send_user_id=send_user_id,
                     send_message=send_message
                 ) if reply_content else ''
-
-                if item_replay:
-                    formatted_reply = item_replay.get('reply_content', '')
 
                 # 如果开启了"只回复一次"功能，记录这次回复
                 if default_reply_settings.get('reply_once', False) and chat_id:
@@ -6428,8 +6425,18 @@ class XianyuLive:
                         delivery_content = None
 
                 if delivery_content:
-                    # 处理备注信息和变量替换
-                    final_content = self._process_delivery_content_with_description(delivery_content, rule.get('card_description', ''))
+                    # 发货文案模板优先生效，未启用时回退到备注变量替换
+                    final_content = self._render_delivery_payload(
+                        delivery_content,
+                        rule,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=send_user_id,
+                        item_title=item_title,
+                        spec_name=spec_name,
+                        spec_value=spec_value,
+                        quantity=requested_item_quantity,
+                    )
 
                     # 增加对应规则或商品规格绑定的发货次数统计。
                     if rule.get("rule_kind") == "variant_binding":
@@ -6453,6 +6460,44 @@ class XianyuLive:
             return None
 
 
+
+    def _render_delivery_payload(
+        self,
+        delivery_content: str,
+        rule: dict,
+        *,
+        order_id: str = None,
+        item_id: str = None,
+        buyer_id: str = None,
+        item_title: str = None,
+        spec_name: str = None,
+        spec_value: str = None,
+        quantity: int = None,
+    ) -> str:
+        """启用发货文案模板时按模板渲染，否则回退到备注变量替换。"""
+        if delivery_content.startswith("__IMAGE_SEND__"):
+            # 图片卡密本身是序列化协议串，套模板会破坏协议。
+            return delivery_content
+        try:
+            from app.delivery_template import build_card_delivery_payload, is_template_enabled
+
+            if is_template_enabled(rule):
+                return build_card_delivery_payload(
+                    rule,
+                    delivery_content,
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    item_title=item_title,
+                    spec_name=spec_name,
+                    spec_value=spec_value,
+                    quantity=quantity,
+                )
+        except Exception as e:
+            logger.warning(f"发货文案模板渲染失败，回退默认内容: {self._safe_str(e)}")
+        return self._process_delivery_content_with_description(
+            delivery_content, rule.get('card_description', '')
+        )
 
     def _process_delivery_content_with_description(self, delivery_content: str, card_description: str) -> str:
         """处理发货内容和备注信息，实现变量替换"""
@@ -6969,6 +7014,106 @@ class XianyuLive:
             reason = body.get("developerMessage") or body.get("reason") or body.get("code")
             raise RuntimeError(str(reason))
         return response
+
+    async def send_im_image(self, cid, toid, image_path, width=None, height=None):
+        """发送图片消息（管家对话框人工发图走这条）。
+
+        与 send_image_msg 的区别：走 _send_im_request 等服务端回执，发送失败会
+        抛异常，调用方（后台接口）能把失败如实告诉用户，而不是 fire-and-forget
+        之后无从判断发没发出去。
+
+        image_path 两种取值：
+        - 已经是闲鱼 CDN 的 http(s) 地址 → 直接发送；
+        - 本地文件路径 → 先经 ImageUploader 上传到闲鱼 CDN 再发送。
+        """
+        cid = str(cid or "").strip()
+        toid = str(toid or "").strip()
+        image_path = str(image_path or "").strip()
+        if not cid or not toid:
+            raise ValueError("会话ID和接收者ID不能为空")
+        if not image_path:
+            raise ValueError("图片地址不能为空")
+
+        if self._is_cdn_url(image_path):
+            image_url = image_path
+            logger.info(f"【{self.cookie_id}】使用已有的CDN图片链接: {image_url}")
+        else:
+            if not os.path.exists(image_path):
+                raise FileNotFoundError(f"图片文件不存在: {image_path}")
+            logger.info(f"【{self.cookie_id}】准备上传本地图片到闲鱼CDN: {image_path}")
+
+            from utils.image_uploader import ImageUploader
+
+            async with ImageUploader(self.cookies_str) as uploader:
+                image_url = await uploader.upload_image(image_path)
+            if not image_url:
+                # 上传失败多数是 Cookie 失效，提示口径与 send_image_msg 保持一致
+                logger.error(f"【{self.cookie_id}】图片上传失败: {image_path}（Cookie可能已失效）")
+                raise RuntimeError(f"图片上传失败（Cookie可能已失效）: {image_path}")
+
+            from utils.image_utils import image_manager
+
+            try:
+                actual_width, actual_height = image_manager.get_image_size(image_path)
+                if actual_width and actual_height:
+                    width, height = actual_width, actual_height
+            except Exception as e:
+                logger.warning(f"【{self.cookie_id}】获取图片尺寸失败，使用默认尺寸: {e}")
+
+        width = int(width or 800)
+        height = int(height or 600)
+
+        image_content = {
+            "contentType": 2,
+            "image": {
+                "pics": [
+                    {
+                        "height": height,
+                        "type": 0,
+                        "url": image_url,
+                        "width": width,
+                    }
+                ]
+            },
+        }
+        content_base64 = str(base64.b64encode(
+            json.dumps(image_content, ensure_ascii=False).encode("utf-8")
+        ), "utf-8")
+
+        full_cid = cid if "@goofish" in cid else f"{cid}@goofish"
+        full_toid = toid if "@goofish" in toid else f"{toid}@goofish"
+        response = await self._send_im_request(
+            "/r/MessageSend/sendByReceiverScope",
+            [
+                {
+                    "uuid": generate_uuid(),
+                    "cid": full_cid,
+                    "conversationType": 1,
+                    "content": {
+                        "contentType": 101,
+                        "custom": {"type": 1, "data": content_base64},
+                    },
+                    "redPointPolicy": 0,
+                    "extension": {"extJson": "{}"},
+                    "ctx": {"appVersion": "1.0", "platform": "web"},
+                    "mtags": {},
+                    "msgReadStatusSetting": 1,
+                },
+                {
+                    "actualReceivers": [
+                        full_toid,
+                        f"{self.myid}@goofish",
+                    ],
+                },
+            ],
+        )
+        body = response.get("body", {}) if isinstance(response, dict) else {}
+        if isinstance(body, dict) and (body.get("reason") or body.get("code")):
+            reason = body.get("developerMessage") or body.get("reason") or body.get("code")
+            raise RuntimeError(str(reason))
+        logger.info(f"【{self.cookie_id}】图片消息发送成功: {image_url}")
+        return response
+
 
     async def init(self, ws):
         # 如果没有token或者token过期，获取新token
@@ -9628,6 +9773,12 @@ class XianyuLive:
             "source_message": send_message,
         }
         try:
+            from utils.message_utils import is_official_card_message
+
+            if is_official_card_message(message_data):
+                # 官方卡片只承载平台状态（评价/收货通知等），不进入任何回复链路
+                logger.debug(f"跳过官方卡片消息，不生成回复: chat_id={chat_id}, item_id={item_id}")
+                return
 
             from app.db_manager import db_manager
             matched_filter = db_manager.matches_message_filter(
@@ -10294,6 +10445,21 @@ class XianyuLive:
                     logger.error(f"订单状态处理失败: {self._safe_str(e)}")
 
             # 【优先处理】检查系统消息和自动发货触发消息（不受人工接入暂停影响）
+            # 买家赠送小红花的系统卡片通常会带订单号；收到后立即尝试收花。
+            if '收到小红花' in str(send_message):
+                import re
+                flower_order = next((m for m in re.findall(r'\d{6,24}', str(send_message))), None)
+                if flower_order:
+                    interaction = db_manager.get_buyer_interaction_settings(self.cookie_id)
+                    if interaction.get('auto_receive_flower_enabled'):
+                        try:
+                            from utils.xianyu_seller_api import XianyuSellerAPI
+                            flower_api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
+                            await flower_api.receive_flower(flower_order)
+                            await flower_api.close()
+                            logger.info(f'【{self.cookie_id}】已自动收下订单 {flower_order} 的小红花')
+                        except Exception as exc:
+                            logger.warning(f'【{self.cookie_id}】自动收花失败: {self._safe_str(exc)}')
             if self._is_auto_delivery_trigger(send_message):
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】检测到自动发货触发消息，进入订单校验')
                 await self._handle_auto_delivery(
@@ -10441,7 +10607,8 @@ class XianyuLive:
             # 如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
             await self._schedule_debounced_reply(
                 chat_id=chat_id,
-                message_data=message_data,
+                # 去重需要解密后的消息 ID 和时间，外层同步包不包含这些字段。
+                message_data=message,
                 websocket=websocket,
                 send_user_name=send_user_name,
                 send_user_id=send_user_id,

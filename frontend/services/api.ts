@@ -1,4 +1,4 @@
-import { get, post, put, del, patch } from '../lib/request';
+import request, { get, post, put, del, patch } from '../lib/request';
 import {
   LoginResponse, AccountDetail, Order, PaginatedResponse,
   AdminStats, AdminUser, Card, CardShipment, SystemSettings, ApiResponse, OrderAnalytics,
@@ -216,6 +216,11 @@ export const updateOrder = async (orderId: string, data: Partial<Order>): Promis
   return put(`/api/orders/${orderId}`, data);
 };
 
+/** 更新订单备注：卖家自用备忘，不发送给买家；空串即清空，上限 500 字。 */
+export const updateOrderNote = async (orderId: string, note: string): Promise<ApiResponse & { seller_note?: string }> => {
+  return put(`/api/orders/${orderId}/note`, { note });
+};
+
 export const deleteOrder = async (orderId: string): Promise<ApiResponse> => {
   return del(`/api/orders/${orderId}`);
 };
@@ -261,6 +266,72 @@ export const importOrders = async (data: Partial<Order>[] | FormData): Promise<a
   });
   return response.json();
 }
+
+/** 从 Content-Disposition 解析文件名，兼容 filename="x" 与 filename*=UTF-8''x（中文会走后者）两种形式。 */
+const parseExportFilename = (disposition: string | undefined): string => {
+  if (!disposition) return '';
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match) {
+    try {
+      return decodeURIComponent(utf8Match[1]);
+    } catch {
+      return utf8Match[1];
+    }
+  }
+  const plainMatch = disposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+  return plainMatch ? plainMatch[1].trim() : '';
+};
+
+/**
+ * 导出订单为 CSV 并触发浏览器下载，返回实际使用的文件名。
+ * 筛选参数语义与 getOrders 一致：均可省略，status 为 'all' 或空表示全部状态。
+ * get() 只返回响应体拿不到 Content-Disposition，这里直接复用带 token
+ * 拦截器的 axios 实例以 Blob 形式取回文件流。
+ */
+export const exportOrders = async (params: {
+  cookie_id?: string;
+  status?: string;
+}): Promise<string> => {
+  const query: Record<string, string> = {};
+  if (params.cookie_id) query.cookie_id = params.cookie_id;
+  if (params.status && params.status !== 'all') query.status = params.status;
+
+  const response = await request.get<Blob>('/api/orders/export', {
+    params: query,
+    responseType: 'blob',
+  });
+
+  const blob = response.data;
+  if (!(blob instanceof Blob) || blob.size === 0) {
+    throw new Error('导出失败：服务器未返回有效文件');
+  }
+
+  // 后端出错时 200 + JSON 错误体会被当成 Blob 存成损坏的 csv，先识别出来转成报错
+  if (blob.type.includes('application/json')) {
+    let message = '导出失败';
+    try {
+      const parsed = JSON.parse(await blob.text());
+      message = parsed?.message || message;
+    } catch {
+      /* 保留默认报错文案 */
+    }
+    throw new Error(message);
+  }
+
+  const headerName = parseExportFilename(response.headers?.['content-disposition']);
+  const filename = /\.csv$/i.test(headerName) ? headerName : `orders_${Date.now()}.csv`;
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+
+  return filename;
+};
 
 // 卖家端订单同步与互动
 export const syncSoldOrders = async (cookieId?: string, days = 7): Promise<any> => {
@@ -877,6 +948,8 @@ export const getReplyRules = async (cookieId?: string): Promise<ReplyRule[]> => 
         id: String(index),
         keyword: item.keyword || '',
         reply_content: item.reply || '',
+        // 透传商品绑定，编辑时据此保留 item_id，UI 也能看到已绑定商品
+        item_id: item.item_id || '',
         match_type: 'exact' as const,
         enabled: true
     }));
@@ -891,10 +964,13 @@ export const updateReplyRule = async (rule: Partial<ReplyRule>, cookieId: string
     if (rule.id) {
         const index = parseInt(rule.id);
         if (index >= 0 && index < keywords.length) {
+            // 编辑时保留原记录的 item_id（后端按 keyword+item_id 做唯一键），
+            // 否则商品专属关键词会被静默改成通用关键词；type/image_url 一并保留
             keywords[index] = {
+                ...keywords[index],
                 keyword: rule.keyword,
                 reply: rule.reply_content,
-                item_id: ''
+                item_id: rule.item_id ?? keywords[index].item_id ?? ''
             };
         }
     } else {
@@ -1250,6 +1326,18 @@ export const sendChatMessage = async (
   data: { cid: string; to_user_id: string; text: string }
 ): Promise<{ success: boolean; message: string; data?: { messageId?: string } }> => {
   return post(`/chat/send/${encodeURIComponent(cookieId)}`, data);
+};
+
+/** 发送聊天图片。文件走 multipart 直传，后端先上传闲鱼 CDN 再发 contentType=2 图片消息。 */
+export const sendChatImage = async (
+  cookieId: string,
+  data: { cid: string; to_user_id: string; file: File }
+): Promise<{ success: boolean; message: string; data?: { messageId?: string } }> => {
+  const formData = new FormData();
+  formData.append('cid', data.cid);
+  formData.append('to_user_id', data.to_user_id);
+  formData.append('image', data.file);
+  return post(`/chat/send-image/${encodeURIComponent(cookieId)}`, formData);
 };
 
 // Default Reply

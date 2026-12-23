@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Body, Query, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from typing import List, Tuple, Optional, Dict, Any
@@ -10,6 +10,7 @@ import time
 import json
 import os
 import re
+import tempfile
 import pandas as pd
 import io
 import asyncio
@@ -1601,6 +1602,71 @@ async def send_chat_message(
     logger.info(
         f"【{cookie_id}】后台用户 {current_user.get('username')} 人工发送闲鱼消息，"
         f"会话={request.cid}, 对方={request.to_user_id}, 长度={len(request.text)}"
+    )
+    return {"success": True, "message": "发送成功", "data": {"messageId": message_id}}
+
+
+
+
+# 聊天图片大小上限。闲鱼 CDN 上传侧本身有压缩，这里只挡明显异常的大文件，
+# 与前端选择文件时的提示保持一致。
+CHAT_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+
+
+@app.post("/chat/send-image/{cookie_id}")
+async def send_chat_image(
+    cookie_id: str,
+    cid: str = Form(...),
+    to_user_id: str = Form(...),
+    image: UploadFile = File(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """管家对话框人工发图：multipart 一步到位。
+
+    文件只落临时文件、经 ImageUploader 上传闲鱼 CDN 后立即删除——刻意不落
+    static/uploads：聊天图片是账号与买家之间的私有内容，落到公网可访问目录
+    等于把买家对话公开。
+    """
+    _get_owned_chat_account(cookie_id, current_user)
+
+    cid = (cid or "").strip()
+    to_user_id = (to_user_id or "").strip()
+    if not cid or not to_user_id:
+        raise HTTPException(status_code=400, detail="会话ID和接收者ID不能为空")
+    if not image.content_type or not image.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="请上传图片文件")
+
+    image_data = await image.read()
+    if not image_data:
+        raise HTTPException(status_code=400, detail="图片文件内容为空")
+    if len(image_data) > CHAT_IMAGE_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="图片大小不能超过 10MB")
+
+    suffix = os.path.splitext(image.filename or "")[1].lower()
+    if not suffix.startswith(".") or len(suffix) > 10:
+        suffix = ".png"
+    fd, temp_path = tempfile.mkstemp(prefix="chat-image-", suffix=suffix)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(image_data)
+        response = await _run_on_account_loop(
+            cookie_id,
+            lambda instance: instance.send_im_image(cid, to_user_id, temp_path),
+        )
+    finally:
+        # 临时文件的生命周期就这一次上传：成功失败都要清掉，别在 temp 里攒垃圾
+        try:
+            os.remove(temp_path)
+        except OSError as e:
+            logger.warning(f"【{cookie_id}】聊天图片临时文件删除失败: {temp_path} ({e})")
+
+    body = response.get("body", {}) if isinstance(response, dict) else {}
+    message_id = ""
+    if isinstance(body, dict):
+        message_id = str(body.get("messageId") or body.get("msgId") or "")
+    logger.info(
+        f"【{cookie_id}】后台用户 {current_user.get('username')} 人工发送闲鱼图片，"
+        f"会话={cid}, 对方={to_user_id}, 文件={image.filename}, 大小={len(image_data)}字节"
     )
     return {"success": True, "message": "发送成功", "data": {"messageId": message_id}}
 
@@ -3970,6 +4036,14 @@ def list_auto_reply_logs(
 
 # ------------------------- 系统设置接口 -------------------------
 
+# 普通用户可见的业务设置白名单（买家互动模板、兜底间隔等）。
+# GET/PUT 共用这一份：读得到的键也要写得了，否则买家互动页保存设置会 403。
+USER_VISIBLE_SETTINGS_KEYS = {
+    'auto_rate_template', 'auto_thanks_template',
+    'auto_rate_enabled', 'auto_flower_enabled', 'auto_receive_flower_enabled',
+    'buyer_interaction_interval',
+}
+
 @app.get('/system-settings/public')
 def get_public_system_settings():
     """获取公开的系统设置（无需认证）"""
@@ -4007,19 +4081,13 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(require_auth)):
     系统级设置不属于他们，也不应让其感知键名。
     """
     from app.db_manager import db_manager
-    # 普通用户可见的业务设置白名单（买家互动模板等）
-    USER_VISIBLE_KEYS = {
-        'auto_rate_template', 'auto_thanks_template',
-        'auto_rate_enabled', 'auto_flower_enabled', 'auto_receive_flower_enabled',
-        'buyer_interaction_interval',
-    }
     try:
         settings = db_manager.get_all_system_settings()
         # 移除敏感信息
         if 'admin_password_hash' in settings:
             del settings['admin_password_hash']
         if current_user['username'] != ADMIN_USERNAME:
-            settings = {k: v for k, v in settings.items() if k in USER_VISIBLE_KEYS}
+            settings = {k: v for k, v in settings.items() if k in USER_VISIBLE_SETTINGS_KEYS}
         return settings
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -4027,13 +4095,21 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(require_auth)):
 
 @app.put('/system-settings/{key}')
 def update_system_setting(key: str, setting_data: SystemSettingIn,
-                          _: Dict[str, Any] = Depends(require_admin)):
-    """更新系统设置"""
+                          current_user: Dict[str, Any] = Depends(get_current_user)):
+    """更新系统设置。
+
+    买家互动页的模板和兜底间隔走这里保存，普通用户也要能写；
+    与 GET 一致，只放行业务白名单内的键，系统级键仍要求管理员。
+    """
     from app.db_manager import db_manager
     try:
         # 禁止直接修改密码哈希
         if key == 'admin_password_hash':
             raise HTTPException(status_code=400, detail='请使用密码修改接口')
+
+        # 普通用户只能改业务白名单内的键，与 GET 的可见范围保持一致
+        if current_user['username'] != ADMIN_USERNAME and key not in USER_VISIBLE_SETTINGS_KEYS:
+            raise HTTPException(status_code=403, detail='需要管理员权限')
 
         success = db_manager.set_system_setting(key, setting_data.value, setting_data.description)
         if success:
@@ -7447,6 +7523,8 @@ def get_items_by_cookie(cookie_id: str, current_user: Dict[str, Any] = Depends(g
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取商品信息失败: {str(e)}")
 
+ITEM_REPLY_CONTENT_MAX_LENGTH = 2000
+
 @app.put("/item-reply/{cookie_id}/{item_id}")
 def update_item_reply(
     cookie_id: str,
@@ -7466,11 +7544,27 @@ def update_item_reply(
         if cookie_id not in user_cookies:
             raise HTTPException(status_code=403, detail="无权限访问该Cookie")
 
-        reply_content = data.get("reply_content", "").strip()
+        raw_reply_content = data.get("reply_content")
+        if not isinstance(raw_reply_content, str):
+            raise HTTPException(status_code=400, detail="回复内容必须是字符串")
+
+        reply_content = raw_reply_content.strip()
         if not reply_content:
             raise HTTPException(status_code=400, detail="回复内容不能为空")
 
-        db_manager.update_item_reply(cookie_id=cookie_id, item_id=item_id, reply_content=reply_content)
+        if len(reply_content) > ITEM_REPLY_CONTENT_MAX_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"回复内容不能超过 {ITEM_REPLY_CONTENT_MAX_LENGTH} 个字符"
+            )
+
+        # 验证商品确实属于该账号，避免给别人的商品配回复
+        if db_manager.get_item_info(cookie_id, item_id) is None:
+            raise HTTPException(status_code=404, detail="商品不存在或不属于该账号")
+
+        success = db_manager.update_item_reply(cookie_id=cookie_id, item_id=item_id, reply_content=reply_content)
+        if not success:
+            raise HTTPException(status_code=500, detail="商品回复更新失败")
 
         return {"message": "商品回复更新成功"}
 
@@ -8026,6 +8120,123 @@ def get_user_orders(
         raise HTTPException(status_code=500, detail=f"查询订单失败: {str(e)}")
 
 
+@app.get('/api/orders/export')
+def export_orders(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    cookie_id: Optional[str] = Query(None, description="筛选Cookie ID"),
+    status: Optional[str] = Query(None, description="筛选状态")
+):
+    """导出当前用户的订单为 CSV 文件（带 UTF-8 BOM，Excel 直接打开中文不乱码）"""
+    import csv
+    from datetime import datetime, timedelta, timezone
+
+    from app.db_manager import db_manager
+
+    try:
+        user_id = current_user['user_id']
+        log_with_user('info', f"导出用户订单 CSV (cookie_id={cookie_id}, status={status})", current_user)
+
+        # 获取用户的所有Cookie（权限过滤：只能导出当前用户所属账号的订单）
+        user_cookies = db_manager.get_all_cookies(user_id)
+
+        # 指定了cookie_id时只导出该账号；cookie_id不属于当前用户时导出空表
+        # （比列表接口更严格，避免传入他人账号ID时误导出自己的全部订单）
+        if cookie_id:
+            if cookie_id not in user_cookies:
+                user_cookies = {}
+            else:
+                user_cookies = {cookie_id: user_cookies[cookie_id]}
+
+        # 商品标题映射（订单表不存标题，从 item_info 带出）
+        item_titles = {}
+        with db_manager.lock:
+            cursor = db_manager.conn.cursor()
+            cursor.execute('SELECT item_id, item_title FROM item_info')
+            for row in cursor.fetchall():
+                if row[1]:
+                    item_titles[row[0]] = row[1]
+
+        # 遍历用户账号取订单，导出用大 limit 覆盖全部订单
+        all_orders = []
+        for cid in user_cookies.keys():
+            orders = db_manager.get_orders_by_cookie(cid, limit=10000)
+            for order in orders:
+                order['item_title'] = item_titles.get(order.get('item_id'), '')
+                # 状态筛选与列表接口同口径（用规范化后的状态值比较）
+                if status and get_order_status(order) != status:
+                    continue
+                all_orders.append(order)
+
+        # 按下单时间倒序，与订单列表展示顺序一致
+        all_orders.sort(key=lambda x: x.get('created_at', ''), reverse=True)
+
+        def sanitize_cell(value) -> str:
+            """CSV 注入防护：以 = + - @ 开头的值前加单引号，防止 Excel 公式注入"""
+            text = '' if value is None else str(value)
+            if text[:1] in ('=', '+', '-', '@'):
+                return "'" + text
+            return text
+
+        def merge_spec(order) -> str:
+            """规格列 = spec_name:spec_value 合并（名称=值），只有一侧时保留那一侧"""
+            name = str(order.get('spec_name') or '').strip()
+            value = str(order.get('spec_value') or '').strip()
+            if name and value:
+                return f'{name}={value}'
+            return value or name
+
+        # 中文表头，列顺序与前端导出需求一致
+        csv_headers = [
+            '订单号', '商品ID', '商品标题', '买家ID', '规格', '数量', '单价', '运费',
+            '订单状态', '收货人', '收货人电话', '收货地址', '城市', '是否议价', '下单时间', '更新时间'
+        ]
+
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(csv_headers)
+        for order in all_orders:
+            # 数量优先 buy_num，兼容旧数据只有 quantity 的情况
+            quantity = order.get('buy_num') or order.get('quantity')
+            writer.writerow([
+                sanitize_cell(order.get('order_id')),
+                sanitize_cell(order.get('item_id')),
+                sanitize_cell(order.get('item_title')),
+                sanitize_cell(order.get('buyer_id')),
+                sanitize_cell(merge_spec(order)),
+                sanitize_cell(quantity),
+                sanitize_cell(order.get('amount')),
+                sanitize_cell(order.get('post_fee')),
+                sanitize_cell(order.get('order_status')),
+                sanitize_cell(order.get('receiver_name')),
+                sanitize_cell(order.get('receiver_phone')),
+                sanitize_cell(order.get('receiver_address')),
+                sanitize_cell(order.get('receiver_city')),
+                '是' if order.get('is_bargain') else '否',
+                sanitize_cell(order.get('created_at')),
+                sanitize_cell(order.get('updated_at')),
+            ])
+
+        # 内容以 UTF-8 BOM 开头，保证 Excel 直接双击打开中文不乱码
+        csv_content = '\ufeff' + buffer.getvalue()
+
+        # 文件名使用 UTC+8 当前时间
+        now_utc8 = datetime.now(timezone(timedelta(hours=8)))
+        filename = now_utc8.strftime('orders_%Y%m%d_%H%M%S.csv')
+
+        log_with_user('info', f"用户订单导出成功，共 {len(all_orders)} 条记录", current_user)
+        return Response(
+            content=csv_content.encode('utf-8'),
+            media_type='text/csv; charset=utf-8',
+            headers={'Content-Disposition': f'attachment; filename="{filename}"'}
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"导出用户订单失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"导出订单失败: {str(e)}")
+
+
 @app.get('/api/seller-features')
 @app.get('/api/orders/seller-features')  # 兼容旧前端缓存
 async def get_seller_features(current_user: Dict[str, Any] = Depends(get_current_user)):
@@ -8410,6 +8621,55 @@ async def update_order(
     except Exception as e:
         log_with_user('error', f"更新订单失败: {str(e)}", current_user)
         raise HTTPException(status_code=500, detail=f"更新订单失败: {str(e)}")
+
+
+@app.put('/api/orders/{order_id}/note')
+def update_order_note(
+    order_id: str,
+    payload: dict = Body(...),
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """
+    更新订单的卖家备注
+    备注仅保存在本地数据库（seller_note），空串表示清空备注
+    """
+    try:
+        from app.db_manager import db_manager
+
+        user_id = current_user['user_id']
+
+        note = payload.get('note')
+        # 备注必须是字符串（空串表示清空备注）
+        if not isinstance(note, str):
+            raise HTTPException(status_code=400, detail="备注内容必须是字符串")
+        # 备注长度上限 500 字
+        if len(note) > 500:
+            raise HTTPException(status_code=400, detail="备注内容不能超过500字")
+
+        log_with_user('info', f"更新订单备注: {order_id}", current_user)
+
+        # 获取用户的所有Cookie
+        user_cookies = db_manager.get_all_cookies(user_id)
+
+        # 验证订单存在且属于当前用户（订单 -> cookie_id -> 用户名下账号）
+        order = db_manager.get_order_by_id(order_id)
+        if not order or order.get('cookie_id') not in user_cookies:
+            log_with_user('warning', f"订单不存在或无权访问: {order_id}", current_user)
+            raise HTTPException(status_code=404, detail="订单不存在或无权访问")
+
+        # 写入备注
+        success = db_manager.update_order_note(order_id, note)
+        if not success:
+            raise HTTPException(status_code=500, detail="备注更新失败")
+
+        log_with_user('info', f"订单备注更新成功: {order_id}", current_user)
+        return {"success": True, "seller_note": note}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"更新订单备注失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"更新订单备注失败: {str(e)}")
 
 
 @app.post('/api/orders/refresh')
