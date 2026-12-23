@@ -15,6 +15,7 @@ import { AccountDetail, AIReplySettings } from '../types';
 import {
   getAccountAISettings,
   getAccountDetails,
+  fetchAIModels,
   testAIConnection,
   updateAccountAISettings,
 } from '../services/api';
@@ -51,6 +52,8 @@ const AIReply: React.FC = () => {
   const [showApiKey, setShowApiKey] = useState(false);
   const [testMessage, setTestMessage] = useState('你好，这个商品现在还能买吗？');
   const [testReply, setTestReply] = useState('');
+  const [modelList, setModelList] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
 
   const selectedAccount = useMemo(
     () => accounts.find(account => account.id === selectedAccountId),
@@ -72,11 +75,32 @@ const AIReply: React.FC = () => {
     setLoading(true);
     setTestReply('');
     setShowApiKey(false);
+    setModelList([]);
     getAccountAISettings(selectedAccountId)
-      .then(data => setSettings({ ...defaultSettings, ...data, api_key: '' }))
+      .then(data => {
+        setSettings({ ...defaultSettings, ...data, api_key: '' });
+        // 配置加载后自动拉取一次模型列表，让下拉框直接可用
+        loadModels(data.base_url, '');
+      })
       .catch(error => notify(error instanceof Error ? error.message : 'AI配置加载失败', 'error'))
       .finally(() => setLoading(false));
   }, [selectedAccountId]);
+
+  const loadModels = async (baseUrl?: string, apiKey?: string) => {
+    if (!selectedAccountId) return;
+    setModelsLoading(true);
+    try {
+      const models = await fetchAIModels(selectedAccountId, {
+        base_url: baseUrl ?? settings.base_url,
+        api_key: apiKey ?? settings.api_key,
+      });
+      setModelList(models);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '获取模型列表失败', 'error');
+    } finally {
+      setModelsLoading(false);
+    }
+  };
 
   const updateSetting = <K extends keyof AIReplySettings>(key: K, value: AIReplySettings[K]) => {
     setSettings(current => ({ ...current, [key]: value }));
@@ -238,13 +262,35 @@ const AIReply: React.FC = () => {
                     />
                   </label>
                   <label>
-                    <span className="mb-1.5 block text-sm font-semibold text-gray-700">模型名称</span>
-                    <input
+                    <span className="mb-1.5 flex items-center justify-between gap-3 text-sm font-semibold text-gray-700">
+                      模型名称
+                      <button
+                        type="button"
+                        onClick={() => loadModels()}
+                        disabled={modelsLoading}
+                        className="inline-flex items-center gap-1 rounded-md bg-gray-100 px-2 py-1 text-xs font-medium text-gray-600 hover:bg-gray-200 disabled:opacity-50"
+                        title="从接口地址重新获取模型列表"
+                      >
+                        {modelsLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                        {modelsLoading ? '获取中…' : '刷新模型列表'}
+                      </button>
+                    </span>
+                    <select
                       value={settings.model_name}
                       onChange={event => updateSetting('model_name', event.target.value)}
                       className="ios-input w-full rounded-md px-3 py-2.5 text-sm"
-                      placeholder="qwen-plus"
-                    />
+                      disabled={modelsLoading && modelList.length === 0}
+                    >
+                      {modelList.length === 0 && <option value={settings.model_name}>{settings.model_name || '请先填写接口地址和API Key'}</option>}
+                      {(modelList.includes(settings.model_name) ? modelList : [settings.model_name, ...modelList])
+                        .filter(name => name)
+                        .map(name => (
+                          <option key={name} value={name}>{name}</option>
+                        ))}
+                    </select>
+                    <p className="mt-0.5 text-xs text-gray-500">
+                      列表来自接口地址 /models 接口；当前值不在列表中时会保留显示。
+                    </p>
                   </label>
                   <label className="md:col-span-2">
                     <span className="mb-1.5 flex items-center justify-between gap-3 text-sm font-semibold text-gray-700">

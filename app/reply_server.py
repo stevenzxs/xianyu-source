@@ -6595,6 +6595,47 @@ async def test_ai_reply(cookie_id: str, test_data: dict,
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
+@app.post("/ai-models/{cookie_id}")
+async def list_ai_models(cookie_id: str, request_data: dict,
+                         current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前接口地址支持的模型列表（OpenAI 兼容 GET /models）。
+
+    fork 定制：供 AI 设置页模型名称下拉框使用。
+    优先使用请求里携带的接口地址/API Key（用户可能正在填写未保存），
+    为空时回退到该账号已保存的配置。
+    """
+    try:
+        if cookie_manager.manager is None:
+            raise HTTPException(status_code=500, detail='CookieManager 未就绪')
+
+        user_cookies = db_manager.get_all_cookies(current_user['user_id'])
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail='无权限操作该账号')
+
+        settings = db_manager.get_ai_reply_settings(cookie_id)
+        base_url = (request_data.get('base_url') or '').strip() or (settings.get('base_url') or '').strip()
+        api_key = (request_data.get('api_key') or '').strip() or (settings.get('api_key') or '').strip()
+        if not base_url:
+            raise HTTPException(status_code=400, detail='未配置API地址，请先填写接口地址')
+        if not api_key:
+            raise HTTPException(status_code=400, detail='未配置API Key，请先填写API Key')
+
+        models = ai_reply_engine.list_models(base_url=base_url, api_key=api_key)
+        return {"models": models}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        err_msg = getattr(e, 'message', None) or str(e)
+        status_code = getattr(getattr(e, 'response', None), 'status_code', None)
+        logger.error(
+            f"获取模型列表失败: {type(e).__name__}"
+            + (f", HTTP {status_code}" if status_code else "")
+            + f", {err_msg}"
+        )
+        raise HTTPException(status_code=400, detail=f'获取模型列表失败: {err_msg}')
+
+
 # ==================== 日志管理API ====================
 
 @app.get("/logs")
@@ -9395,7 +9436,7 @@ async def import_orders(
 
 # 定义后端 API 的一级路径。未匹配的 API 路径必须返回 JSON 404，不能回退到 SPA。
 API_ROOTS = {
-    'admin', 'ai-reply-settings', 'ai-reply-test', 'analytics', 'api', 'backup',
+    'admin', 'ai-models', 'ai-reply-settings', 'ai-reply-test', 'analytics', 'api', 'backup',
     'cards', 'change-admin-password', 'change-password', 'cookie', 'cookies',
     'blacklist', 'debug', 'default-replies', 'delivery-block-rules', 'delivery-rules', 'face-verification',
     'generate-captcha', 'geetest', 'health', 'item-reply', 'itemReplays', 'items',

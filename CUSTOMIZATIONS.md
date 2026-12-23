@@ -21,6 +21,15 @@
 - **原因**：上游 workflow 只在 push 到 `main` 或 `v*` tag 时构建；我们的生产分支是 portable-custom，需要推送到它时自动构建发布。
 - **合并提示**：上游若更新此 workflow，注意保留这三处定制；如未来需要支持 ARM 设备（NAS 等），把 platforms 改回 `linux/amd64,linux/arm64` 即可。
 
+### 3. AI 设置页模型名称下拉框（`app/reply_server.py` / `app/ai_reply_engine.py` / `frontend`）
+
+- **改动**：
+  - 后端新增 `POST /ai-models/{cookie_id}`：用该账号的接口地址 + API Key（优先用请求中未保存的新值）调用 OpenAI 兼容 `GET /models`，返回模型 id 列表；已加入 `API_ROOTS`。
+  - `ai_reply_engine.list_models()`：模型列表获取逻辑。
+  - 前端 `AIReply.tsx` 模型名称输入框改为下拉框（选项来自 `/models` 接口），带「刷新模型列表」按钮，进入页面自动加载一次；已保存值不在列表中时保留显示，兼容手动填写。
+- **原因**：不同中转站支持的模型名不同，手动填写容易出错（如填 `DeepSeek-V4.1-Flash-1214` 而服务端只认 `deepseek-flash`），测试回复时报 400 难以理解。
+- **合并提示**：上游若改动 AI 设置页或 `ai-reply-test` 路由，注意保留本定制。
+
 ## 同步上游 SOP（供 AI / 人工执行，务必按顺序）
 
 > 每次同步上游时严格按以下步骤执行，不要跳过第 5 步的核对。

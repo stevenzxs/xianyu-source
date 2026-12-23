@@ -217,6 +217,15 @@ class AIReplyEngine:
             logger.error(f"Gemini API 响应格式错误: {type(e).__name__}")
             raise RuntimeError("Gemini API 响应格式错误")
 
+    def list_models(self, base_url: str, api_key: str) -> List[str]:
+        """调用 OpenAI 兼容接口的 GET /models，返回服务商支持的模型 id 列表。
+
+        fork 定制：用于 AI 设置页的模型名称下拉框。
+        """
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=15)
+        models = client.models.list()
+        return sorted({m.id for m in models.data if getattr(m, 'id', None)})
+
     def _call_openai_api(self, client: OpenAI, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
         """调用OpenAI兼容API"""
         try:

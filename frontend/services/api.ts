@@ -1044,6 +1044,14 @@ export const updateAccountAISettings = async (cookieId: string, settings: Partia
   return put(`/ai-reply-settings/${cookieId}`, payload);
 }
 
+export const fetchAIModels = async (
+  cookieId: string,
+  payload: { base_url?: string; api_key?: string } = {},
+): Promise<string[]> => {
+  const result = await post<{ models?: string[] }>(`/ai-models/${cookieId}`, payload);
+  return result.models ?? [];
+}
+
 export const testAIConnection = async (
   cookieId: string,
   payload: {
