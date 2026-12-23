@@ -15,6 +15,39 @@
 - **原因**：便携包/Docker 镜像默认不含 frontend 源码，避免向用户误报「构建失败」。
 - **合并冲突提示**：上游若改动 `_build_frontend()` 的启动逻辑，应接受上游改动后重新叠加此分支判断。
 
+## 同步上游 SOP（供 AI / 人工执行，务必按顺序）
+
+> 每次同步上游时严格按以下步骤执行，不要跳过第 5 步的核对。
+
+```bash
+# 0. 前置条件：仓库须已配置 upstream 远端（23Star/xianyu-super-butler）。
+#    若上游仓库改名/转移，先更新：git remote set-url upstream <新地址>
+
+# 1. 拉取远端
+git fetch upstream
+git fetch origin
+
+# 2. 同步 main（上游的干净副本，应 fast-forward）
+git checkout main
+git merge upstream/main
+git push origin main
+
+# 3. 合并进定制分支
+git checkout portable-custom
+git merge main --no-edit
+
+# 4. 如有冲突：逐一解决。原则——先接受上游改动，再把「当前定制点」
+#    一节中的每个定制重新叠加到上游新代码上；不要直接保留旧的定制代码版本。
+
+# 5. 核对定制点（必须执行，通过后才允许推送）
+git diff upstream/main..portable-custom --stat
+# 预期输出：只包含「当前定制点」一节列出的文件（目前仅 Start.py）。
+# 若出现意外文件差异 → 说明合并出了问题，停止并排查，不要推送。
+
+# 6. 核对通过后推送，并更新下方「同步上游操作记录」表
+git push origin portable-custom
+```
+
 ## 同步上游操作记录
 
 | 日期 | 上游版本 | 合并提交 | 冲突 |
