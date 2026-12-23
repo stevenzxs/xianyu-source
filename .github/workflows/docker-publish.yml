@@ -16,6 +16,7 @@ on:
       - 'v*'
     branches:
       - main
+      - portable-custom
   workflow_dispatch:
 
 env:
@@ -54,6 +55,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=portable-latest,enable=${{ github.ref_name == 'portable-custom' }}
             type=ref,event=tag
             type=semver,pattern={{version}}
 

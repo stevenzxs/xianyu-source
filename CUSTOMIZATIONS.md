@@ -15,6 +15,12 @@
 - **原因**：便携包/Docker 镜像默认不含 frontend 源码，避免向用户误报「构建失败」。
 - **合并冲突提示**：上游若改动 `_build_frontend()` 的启动逻辑，应接受上游改动后重新叠加此分支判断。
 
+### 2. `.github/workflows/docker-publish.yml` — 增加 portable-custom 分支触发
+
+- **改动**：push 触发分支增加 `portable-custom`；新增 tag `portable-latest`（仅 portable-custom 分支构建时打上）。镜像发布到 `ghcr.io/stevenzxs/xianyu-source`。
+- **原因**：上游 workflow 只在 push 到 `main` 或 `v*` tag 时构建；我们的生产分支是 portable-custom，需要推送到它时自动构建发布。
+- **合并提示**：上游若更新此 workflow，注意保留这两个定制。
+
 ## 同步上游 SOP（供 AI / 人工执行，务必按顺序）
 
 > 每次同步上游时严格按以下步骤执行，不要跳过第 5 步的核对。
@@ -41,7 +47,8 @@ git merge main --no-edit
 
 # 5. 核对定制点（必须执行，通过后才允许推送）
 git diff upstream/main..portable-custom --stat
-# 预期输出：只包含「当前定制点」一节列出的文件（目前仅 Start.py）。
+# 预期输出：只包含「当前定制点」一节列出的文件（目前为 Start.py 和
+# .github/workflows/docker-publish.yml）。
 # 若出现意外文件差异 → 说明合并出了问题，停止并排查，不要推送。
 
 # 6. 核对通过后推送，并更新下方「同步上游操作记录」表
